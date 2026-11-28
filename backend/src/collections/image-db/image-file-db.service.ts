@@ -2,19 +2,23 @@ import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { ImageEntryVariant } from 'picsur-shared/dist/dto/image-entry-variant.enum';
 import {
-    AsyncFailable,
-    Fail,
-    FT,
-    HasFailed,
+  AsyncFailable,
+  Fail,
+  FT,
+  HasFailed,
 } from 'picsur-shared/dist/types/failable';
 import { LessThan, Repository } from 'typeorm';
 import { EImageDerivativeBackend } from '../../database/entities/images/image-derivative.entity.js';
 import { EImageFileBackend } from '../../database/entities/images/image-file.entity.js';
 
-const A_DAY_IN_SECONDS = 24 * 60 * 60;
+// Touching a derivative more often than this turns cache hits into write
+// amplification. Touching less often leaves the cleanup cutoff too imprecise.
+const DERIVATIVE_REFRESH_INTERVAL_SECONDS = 60 * 60;
 
 @Injectable()
 export class ImageFileDBService {
+  private readonly derivativeLocks = new Map<string, Promise<void>>();
+
   constructor(
     @InjectRepository(EImageFileBackend)
     private readonly imageFileRepo: Repository<EImageFileBackend>,
@@ -145,19 +149,36 @@ export class ImageFileDBService {
     key: string,
   ): AsyncFailable<EImageDerivativeBackend | null> {
     try {
-      const derivative = await this.imageDerivativeRepo.findOne({
-        where: { image_id: imageId, key },
-      });
-      if (!derivative) return null;
+      const release = await this.acquireDerivativeLock(imageId, key);
+      try {
+        const derivative = await this.imageDerivativeRepo.findOne({
+          where: { image_id: imageId, key },
+        });
+        if (!derivative) return null;
 
-      // Ensure read time updated to within 1 day precision
-      const yesterday = new Date(Date.now() - A_DAY_IN_SECONDS * 1000);
-      if (derivative.last_read > yesterday) {
-        derivative.last_read = new Date();
-        return await this.imageDerivativeRepo.save(derivative);
+        const now = new Date();
+        const refreshBefore = new Date(
+          now.getTime() - DERIVATIVE_REFRESH_INTERVAL_SECONDS * 1000,
+        );
+
+        // Only persist a coarse-grained touch. The conditional update also
+        // prevents concurrent readers from writing the same row twice.
+        if (derivative.last_read < refreshBefore) {
+          await this.imageDerivativeRepo.update(
+            {
+              image_id: imageId,
+              key,
+              last_read: LessThan(refreshBefore),
+            },
+            { last_read: now },
+          );
+          derivative.last_read = now;
+        }
+
+        return derivative;
+      } finally {
+        release();
       }
-
-      return derivative;
     } catch (e) {
       return Fail(FT.Database, e);
     }
@@ -167,13 +188,70 @@ export class ImageFileDBService {
     olderThanSeconds: number,
   ): AsyncFailable<number> {
     try {
-      const result = await this.imageDerivativeRepo.delete({
-        last_read: LessThan(new Date(Date.now() - olderThanSeconds * 1000)),
+      // A row may have been read since its last timestamp write. Keep it for
+      // one refresh interval so cleanup cannot evict a freshly-read row.
+      const effectiveOlderThanSeconds = Math.max(
+        olderThanSeconds,
+        DERIVATIVE_REFRESH_INTERVAL_SECONDS,
+      );
+      const cutoff = new Date(Date.now() - effectiveOlderThanSeconds * 1000);
+
+      const candidates = await this.imageDerivativeRepo.find({
+        where: { last_read: LessThan(cutoff) },
+        select: ['image_id', 'key'],
       });
 
-      return result.affected ?? 0;
+      let affected = 0;
+      for (const candidate of candidates) {
+        const release = await this.acquireDerivativeLock(
+          candidate.image_id,
+          candidate.key,
+        );
+        try {
+          // Re-check the timestamp under the read lock. If the row was read
+          // while cleanup was waiting, this delete becomes a no-op.
+          const result = await this.imageDerivativeRepo.delete({
+            image_id: candidate.image_id,
+            key: candidate.key,
+            last_read: LessThan(cutoff),
+          });
+          affected += result.affected ?? 0;
+        } finally {
+          release();
+        }
+      }
+
+      return affected;
     } catch (e) {
       return Fail(FT.Database, e);
     }
+  }
+
+  private async acquireDerivativeLock(
+    imageId: string,
+    key: string,
+  ): Promise<() => void> {
+    const lockKey = `${imageId}:${key}`;
+    const previous = this.derivativeLocks.get(lockKey) ?? Promise.resolve();
+
+    let releaseCurrent!: () => void;
+    const current = new Promise<void>((resolve) => {
+      releaseCurrent = resolve;
+    });
+    const tail = previous.then(() => current);
+    this.derivativeLocks.set(lockKey, tail);
+
+    await previous;
+
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      releaseCurrent();
+
+      if (this.derivativeLocks.get(lockKey) === tail) {
+        this.derivativeLocks.delete(lockKey);
+      }
+    };
   }
 }
