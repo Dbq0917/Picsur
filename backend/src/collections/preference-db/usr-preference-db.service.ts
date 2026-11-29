@@ -76,7 +76,7 @@ export class UsrPreferenceDbService {
 
     // See the comment in 'mutex-fallback.ts' for why we are using a mutex here
     return MutexFallBack(
-      'fetchUsrPrefrence',
+      `fetchUsrPreference-${userid}-${validatedKey}`,
       async () => {
         let existing: EUsrPreferenceBackend | null;
         try {

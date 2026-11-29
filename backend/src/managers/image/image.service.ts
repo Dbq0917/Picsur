@@ -149,6 +149,7 @@ export class ImageManagerService {
     if (HasFailed(targetFileType)) return targetFileType;
 
     const converted_key = this.getConvertHash({ mime: fileType, ...options });
+    const wait_key = `${imageId}:${converted_key}`;
 
     const allow_editing = await this.sysPref.getBooleanPreference(
       SysPreference.AllowEditing,
@@ -156,7 +157,7 @@ export class ImageManagerService {
     if (HasFailed(allow_editing)) return allow_editing;
 
     return MutexFallBack(
-      converted_key,
+      wait_key,
       () => {
         return this.imageFilesService.getDerivative(imageId, converted_key);
       },
