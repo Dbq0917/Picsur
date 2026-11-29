@@ -4,18 +4,19 @@ import { fileTypeFromBuffer, FileTypeResult } from 'file-type';
 import { ImageRequestParams } from 'picsur-shared/dist/dto/api/image.dto';
 import { ImageEntryVariant } from 'picsur-shared/dist/dto/image-entry-variant.enum';
 import {
-    AnimFileType,
-    FileType,
-    ImageFileType,
-    Mime2FileType,
+  AnimFileType,
+  FileType,
+  ImageFileType,
+  Mime2FileType,
 } from 'picsur-shared/dist/dto/mimes.dto';
 import { SysPreference } from 'picsur-shared/dist/dto/sys-preferences.enum';
 import { UsrPreference } from 'picsur-shared/dist/dto/usr-preferences.enum';
 import {
-    AsyncFailable,
-    Fail,
-    FT,
-    HasFailed,
+  AsyncFailable,
+  Fail,
+  Failure,
+  FT,
+  HasFailed,
 } from 'picsur-shared/dist/types/failable';
 import { FindResult } from 'picsur-shared/dist/types/find-result';
 import { ParseFileType } from 'picsur-shared/dist/util/parse-mime';
@@ -116,6 +117,7 @@ export class ImageManagerService {
       userid,
       name,
       withDeleteKey,
+      false,
     );
     if (HasFailed(imageEntity)) return imageEntity;
 
@@ -125,7 +127,8 @@ export class ImageManagerService {
       processResult.image,
       processResult.filetype,
     );
-    if (HasFailed(imageFileEntity)) return imageFileEntity;
+    if (HasFailed(imageFileEntity))
+      return await this.rollbackUpload(imageEntity.id, imageFileEntity);
 
     if (keepOriginal) {
       const originalFileEntity = await this.imageFilesService.setFile(
@@ -134,9 +137,15 @@ export class ImageManagerService {
         image,
         fileType.identifier,
       );
-      if (HasFailed(originalFileEntity)) return originalFileEntity;
+      if (HasFailed(originalFileEntity))
+        return await this.rollbackUpload(imageEntity.id, originalFileEntity);
     }
 
+    const committed = await this.imagesService.commitUpload(imageEntity.id);
+    if (HasFailed(committed))
+      return await this.rollbackUpload(imageEntity.id, committed);
+
+    imageEntity.is_committed = true;
     return imageEntity;
   }
 
@@ -195,10 +204,16 @@ export class ImageManagerService {
   // File getters ==============================================================
 
   public async getMaster(imageId: string): AsyncFailable<EImageFileBackend> {
+    const committed = await this.ensureCommitted(imageId);
+    if (HasFailed(committed)) return committed;
+
     return this.imageFilesService.getFile(imageId, ImageEntryVariant.MASTER);
   }
 
   public async getMasterFileType(imageId: string): AsyncFailable<FileType> {
+    const committed = await this.ensureCommitted(imageId);
+    if (HasFailed(committed)) return committed;
+
     const mime = await this.imageFilesService.getFileTypes(imageId);
     if (HasFailed(mime)) return mime;
 
@@ -209,10 +224,16 @@ export class ImageManagerService {
   }
 
   public async getOriginal(imageId: string): AsyncFailable<EImageFileBackend> {
+    const committed = await this.ensureCommitted(imageId);
+    if (HasFailed(committed)) return committed;
+
     return this.imageFilesService.getFile(imageId, ImageEntryVariant.ORIGINAL);
   }
 
   public async getOriginalFileType(imageId: string): AsyncFailable<FileType> {
+    const committed = await this.ensureCommitted(imageId);
+    if (HasFailed(committed)) return committed;
+
     const filetypes = await this.imageFilesService.getFileTypes(imageId);
     if (HasFailed(filetypes)) return filetypes;
 
@@ -226,6 +247,9 @@ export class ImageManagerService {
     [ImageEntryVariant.MASTER]: string;
     [ImageEntryVariant.ORIGINAL]: string | undefined;
   }> {
+    const committed = await this.ensureCommitted(imageId);
+    if (HasFailed(committed)) return committed;
+
     const result = await this.imageFilesService.getFileTypes(imageId);
     if (HasFailed(result)) return result;
 
@@ -240,6 +264,40 @@ export class ImageManagerService {
   }
 
   // Util stuff ==================================================================
+
+  private async ensureCommitted(imageId: string): AsyncFailable<true> {
+    const image = await this.imagesService.findOne(imageId, undefined);
+    if (HasFailed(image)) return image;
+
+    return true;
+  }
+
+  private async rollbackUpload(imageId: string, failure: Failure) {
+    const imageDeleted = await this.imagesService.discardUpload(imageId);
+    if (HasFailed(imageDeleted)) {
+      this.logger.error(
+        `Failed to remove rejected upload ${imageId}: ${imageDeleted.getReason()}`,
+      );
+      return failure;
+    }
+
+    if (!imageDeleted) {
+      this.logger.warn(
+        `Rejected upload ${imageId} was no longer pending, leaving its files untouched`,
+      );
+      return failure;
+    }
+
+    const filesDeleted =
+      await this.imageFilesService.deleteFilesForImage(imageId);
+    if (HasFailed(filesDeleted)) {
+      this.logger.error(
+        `Failed to remove files for rejected upload ${imageId}: ${filesDeleted.getReason()}`,
+      );
+    }
+
+    return failure;
+  }
 
   private async getFileTypeFromBuffer(image: Buffer): AsyncFailable<FileType> {
     const filetypeResult: FileTypeResult | undefined =

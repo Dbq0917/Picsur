@@ -17,11 +17,13 @@ export class ImageDBService {
     userid: string,
     filename: string,
     withDeleteKey: boolean,
+    committed = true,
   ): AsyncFailable<EImageBackend> {
     let imageEntity = new EImageBackend();
     imageEntity.user_id = userid;
     imageEntity.created = new Date();
     imageEntity.file_name = filename;
+    imageEntity.is_committed = committed;
     if (withDeleteKey) imageEntity.delete_key = generateRandomString(32);
 
     try {
@@ -42,7 +44,7 @@ export class ImageDBService {
   ): AsyncFailable<EImageBackend> {
     try {
       const found = await this.imageRepo.findOne({
-        where: { id, user_id: userid },
+        where: { id, user_id: userid, is_committed: true },
       });
 
       if (!found) return Fail(FT.NotFound, 'Image not found');
@@ -67,6 +69,7 @@ export class ImageDBService {
         order: { created: 'DESC' },
         where: {
           user_id: userid,
+          is_committed: true,
         },
       });
 
@@ -85,7 +88,36 @@ export class ImageDBService {
 
   public async count(): AsyncFailable<number> {
     try {
-      return await this.imageRepo.count();
+      return await this.imageRepo.count({
+        where: { is_committed: true },
+      });
+    } catch (e) {
+      return Fail(FT.Database, e);
+    }
+  }
+
+  public async commitUpload(id: string): AsyncFailable<true> {
+    try {
+      const result = await this.imageRepo.update(
+        { id, is_committed: false },
+        { is_committed: true },
+      );
+
+      if (!result.affected) return Fail(FT.NotFound, 'Pending image not found');
+
+      return true;
+    } catch (e) {
+      return Fail(FT.Database, e);
+    }
+  }
+
+  public async discardUpload(id: string): AsyncFailable<boolean> {
+    try {
+      const result = await this.imageRepo.delete({
+        id,
+        is_committed: false,
+      });
+      return (result.affected ?? 0) > 0;
     } catch (e) {
       return Fail(FT.Database, e);
     }
@@ -98,7 +130,7 @@ export class ImageDBService {
   ): AsyncFailable<EImageBackend> {
     try {
       const found = await this.imageRepo.findOne({
-        where: { id, user_id: userid },
+        where: { id, user_id: userid, is_committed: true },
       });
 
       if (!found) return Fail(FT.NotFound, 'Image not found');
@@ -128,6 +160,7 @@ export class ImageDBService {
         where: {
           id: In(ids),
           user_id: userid,
+          is_committed: true,
         },
       });
 
@@ -150,7 +183,7 @@ export class ImageDBService {
   ): AsyncFailable<EImageBackend> {
     try {
       const found = await this.imageRepo.findOne({
-        where: { id, delete_key: key },
+        where: { id, delete_key: key, is_committed: true },
       });
 
       if (!found) return Fail(FT.NotFound, 'Image not found');
@@ -182,6 +215,7 @@ export class ImageDBService {
     try {
       const res = await this.imageRepo.delete({
         expires_at: LessThan(new Date()),
+        is_committed: true,
       });
 
       return res.affected ?? 0;

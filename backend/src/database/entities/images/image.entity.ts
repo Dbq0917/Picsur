@@ -38,6 +38,12 @@ export class EImageBackend implements EImage {
   })
   delete_key?: string;
 
+  @Column({
+    nullable: false,
+    default: true,
+  })
+  is_committed: boolean;
+
   @OneToMany(() => EImageDerivativeBackend, (derivative) => derivative.image_id)
   derivatives: EImageDerivativeBackend[];
 

@@ -7,6 +7,7 @@ import { V040B1662485374471 } from './1662485374471-V_0_4_0_b.js';
 import { V040C1662535484200 } from './1662535484200-V_0_4_0_c.js';
 import { V040D1662728275448 } from './1662728275448-V_0_4_0_d.js';
 import { V050A1672154027079 } from './1672154027079-V_0_5_0_a.js';
+import { V058A1795996800000 } from './1795996800000-V_0_5_8_a.js';
 
 export const MigrationList: Newable<MigrationInterface>[] = [
   V030A1661692206479,
@@ -16,4 +17,5 @@ export const MigrationList: Newable<MigrationInterface>[] = [
   V040C1662535484200,
   V040D1662728275448,
   V050A1672154027079,
+  V058A1795996800000,
 ];

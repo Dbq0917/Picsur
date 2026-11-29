@@ -2,10 +2,10 @@ import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { ImageEntryVariant } from 'picsur-shared/dist/dto/image-entry-variant.enum';
 import {
-    AsyncFailable,
-    Fail,
-    FT,
-    HasFailed,
+  AsyncFailable,
+  Fail,
+  FT,
+  HasFailed,
 } from 'picsur-shared/dist/types/failable';
 import { LessThan, Repository } from 'typeorm';
 import { EImageDerivativeBackend } from '../../database/entities/images/image-derivative.entity.js';
@@ -91,6 +91,15 @@ export class ImageFileDBService {
 
       await this.imageFileRepo.delete({ image_id: imageId, variant: variant });
       return found;
+    } catch (e) {
+      return Fail(FT.Database, e);
+    }
+  }
+
+  public async deleteFilesForImage(imageId: string): AsyncFailable<true> {
+    try {
+      await this.imageFileRepo.delete({ image_id: imageId });
+      return true;
     } catch (e) {
       return Fail(FT.Database, e);
     }
