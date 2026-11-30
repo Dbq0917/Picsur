@@ -12,6 +12,10 @@ import { ImageConverterService } from './image-converter.service.js';
 import { ImageProcessorService } from './image-processor.service.js';
 import { ImageManagerService } from './image.service.js';
 
+// Pending uploads older than this are guaranteed to belong to dead request
+// processes (any live upload finishes far quicker), so they can be collected.
+const ABANDONED_UPLOAD_GRACE_MS = 1000 * 60 * 60;
+
 @Module({
   imports: [ImageDBModule, PreferenceDbModule],
   providers: [
@@ -31,6 +35,7 @@ export class ImageManagerModule implements OnModuleInit {
   ) {}
 
   async onModuleInit() {
+    await this.cleanupAbandonedUploads();
     await this.imageManagerCron();
   }
 
@@ -38,6 +43,26 @@ export class ImageManagerModule implements OnModuleInit {
   private async imageManagerCron() {
     await this.cleanupDerivatives();
     await this.cleanupExpired();
+  }
+
+  // Crash recovery only: runs once at startup. It does not power the
+  // correctness guarantee (pending rows are already invisible and every
+  // failed in-process upload compensates synchronously); it just reclaims
+  // rows left behind by a hard process crash or lost database connection.
+  private async cleanupAbandonedUploads() {
+    const cutoff = new Date(Date.now() - ABANDONED_UPLOAD_GRACE_MS);
+    const cleanedUp = await this.imageDB.cleanupAbandoned(cutoff);
+
+    if (HasFailed(cleanedUp)) {
+      cleanedUp.print(this.logger);
+      return;
+    }
+
+    if (cleanedUp > 0) {
+      this.logger.warn(
+        `Cleaned up ${cleanedUp} abandoned uploads from a previous run`,
+      );
+    }
   }
 
   private async cleanupDerivatives() {

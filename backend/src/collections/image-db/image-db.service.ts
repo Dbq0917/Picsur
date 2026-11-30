@@ -5,6 +5,7 @@ import { FindResult } from 'picsur-shared/dist/types/find-result';
 import { generateRandomString } from 'picsur-shared/dist/util/random';
 import { In, LessThan, Repository } from 'typeorm';
 import { EImageBackend } from '../../database/entities/images/image.entity.js';
+import { ImageStatus } from '../../database/entities/images/image-status.enum.js';
 
 @Injectable()
 export class ImageDBService {
@@ -17,11 +18,13 @@ export class ImageDBService {
     userid: string,
     filename: string,
     withDeleteKey: boolean,
+    status: ImageStatus = ImageStatus.Ready,
   ): AsyncFailable<EImageBackend> {
     let imageEntity = new EImageBackend();
     imageEntity.user_id = userid;
     imageEntity.created = new Date();
     imageEntity.file_name = filename;
+    imageEntity.status = status;
     if (withDeleteKey) imageEntity.delete_key = generateRandomString(32);
 
     try {
@@ -42,7 +45,7 @@ export class ImageDBService {
   ): AsyncFailable<EImageBackend> {
     try {
       const found = await this.imageRepo.findOne({
-        where: { id, user_id: userid },
+        where: { id, user_id: userid, status: ImageStatus.Ready },
       });
 
       if (!found) return Fail(FT.NotFound, 'Image not found');
@@ -67,6 +70,7 @@ export class ImageDBService {
         order: { created: 'DESC' },
         where: {
           user_id: userid,
+          status: ImageStatus.Ready,
         },
       });
 
@@ -85,7 +89,50 @@ export class ImageDBService {
 
   public async count(): AsyncFailable<number> {
     try {
-      return await this.imageRepo.count();
+      return await this.imageRepo.count({
+        where: { status: ImageStatus.Ready },
+      });
+    } catch (e) {
+      return Fail(FT.Database, e);
+    }
+  }
+
+  // Flips a pending upload to ready once its master file has been committed.
+  // This is a short, single-row write, so it never holds a lock for the
+  // duration of the (potentially large) file write itself.
+  public async markReady(id: string): AsyncFailable<EImageBackend> {
+    try {
+      const found = await this.imageRepo.findOne({ where: { id } });
+      if (!found) return Fail(FT.NotFound, 'Image not found');
+
+      found.status = ImageStatus.Ready;
+      return await this.imageRepo.save(found);
+    } catch (e) {
+      return Fail(FT.Database, e);
+    }
+  }
+
+  // Hard delete by primary key, used to roll a failed upload back.
+  // The ON DELETE CASCADE foreign keys remove its file rows too.
+  public async hardDelete(id: string): AsyncFailable<true> {
+    try {
+      await this.imageRepo.delete({ id });
+      return true;
+    } catch (e) {
+      return Fail(FT.Database, e);
+    }
+  }
+
+  // Crash recovery: pending rows whose upload process is definitely gone.
+  // Only meant to be invoked at startup, not on a timer or on the read path.
+  public async cleanupAbandoned(olderThan: Date): AsyncFailable<number> {
+    try {
+      const res = await this.imageRepo.delete({
+        status: ImageStatus.Pending,
+        created: LessThan(olderThan),
+      });
+
+      return res.affected ?? 0;
     } catch (e) {
       return Fail(FT.Database, e);
     }

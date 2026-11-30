@@ -4,18 +4,19 @@ import { fileTypeFromBuffer, FileTypeResult } from 'file-type';
 import { ImageRequestParams } from 'picsur-shared/dist/dto/api/image.dto';
 import { ImageEntryVariant } from 'picsur-shared/dist/dto/image-entry-variant.enum';
 import {
-    AnimFileType,
-    FileType,
-    ImageFileType,
-    Mime2FileType,
+  AnimFileType,
+  FileType,
+  ImageFileType,
+  Mime2FileType,
 } from 'picsur-shared/dist/dto/mimes.dto';
 import { SysPreference } from 'picsur-shared/dist/dto/sys-preferences.enum';
 import { UsrPreference } from 'picsur-shared/dist/dto/usr-preferences.enum';
 import {
-    AsyncFailable,
-    Fail,
-    FT,
-    HasFailed,
+  AsyncFailable,
+  Failure,
+  Fail,
+  FT,
+  HasFailed,
 } from 'picsur-shared/dist/types/failable';
 import { FindResult } from 'picsur-shared/dist/types/find-result';
 import { ParseFileType } from 'picsur-shared/dist/util/parse-mime';
@@ -27,6 +28,7 @@ import { UsrPreferenceDbService } from '../../collections/preference-db/usr-pref
 import { EImageDerivativeBackend } from '../../database/entities/images/image-derivative.entity.js';
 import { EImageFileBackend } from '../../database/entities/images/image-file.entity.js';
 import { EImageBackend } from '../../database/entities/images/image.entity.js';
+import { ImageStatus } from '../../database/entities/images/image-status.enum.js';
 import { MutexFallBack } from '../../util/mutex-fallback.js';
 import { ImageConverterService } from './image-converter.service.js';
 import { ImageProcessorService } from './image-processor.service.js';
@@ -90,6 +92,8 @@ export class ImageManagerService {
     image: Buffer,
     withDeleteKey: boolean,
   ): AsyncFailable<EImageBackend> {
+    // Everything that can fail before any state is created is done first,
+    // so a rejected upload leaves nothing behind at all.
     const fileType = await this.getFileTypeFromBuffer(image);
     if (HasFailed(fileType)) return fileType;
 
@@ -111,22 +115,33 @@ export class ImageManagerService {
       return filename.substring(0, index);
     })();
 
-    // Save processed to db
+    // Step 1: reserve the row in a short, single-row transaction.
+    // It stays Pending and is excluded from lists and counts until the
+    // master file is committed. The large bytea write is not part of this
+    // transaction, so the table is never locked for the duration of it.
     const imageEntity = await this.imagesService.create(
       userid,
       name,
       withDeleteKey,
+      ImageStatus.Pending,
     );
     if (HasFailed(imageEntity)) return imageEntity;
 
+    // Step 2: write the (potentially 20MB) master bytea outside of any
+    // long-lived transaction. On failure the reserved row is rolled back.
     const imageFileEntity = await this.imageFilesService.setFile(
       imageEntity.id,
       ImageEntryVariant.MASTER,
       processResult.image,
       processResult.filetype,
     );
-    if (HasFailed(imageFileEntity)) return imageFileEntity;
+    if (HasFailed(imageFileEntity)) {
+      return await this.abortUpload(imageEntity.id, imageFileEntity);
+    }
 
+    // The optional original is best effort relative to the master: if it
+    // cannot be stored we still roll the whole upload back rather than
+    // leaving a master-only half product behind.
     if (keepOriginal) {
       const originalFileEntity = await this.imageFilesService.setFile(
         imageEntity.id,
@@ -134,10 +149,39 @@ export class ImageManagerService {
         image,
         fileType.identifier,
       );
-      if (HasFailed(originalFileEntity)) return originalFileEntity;
+      if (HasFailed(originalFileEntity)) {
+        return await this.abortUpload(imageEntity.id, originalFileEntity);
+      }
     }
 
-    return imageEntity;
+    // Step 3: another short, single-row transaction publishes the image.
+    // Only at this point does it appear in lists and increment counts.
+    const readyEntity = await this.imagesService.markReady(imageEntity.id);
+    if (HasFailed(readyEntity)) {
+      return await this.abortUpload(imageEntity.id, readyEntity);
+    }
+
+    if (readyEntity.delete_key === null) delete readyEntity.delete_key;
+    return readyEntity;
+  }
+
+  // Synchronous compensation for a failed upload. Removes the reserved row
+  // and, via ON DELETE CASCADE, every file/derivative row already written.
+  // Because it runs inside the same request, a refresh one second later
+  // never shows the half-finished upload. The original failure is preserved
+  // and returned to the caller; cleanup trouble is only logged.
+  private async abortUpload(
+    imageId: string,
+    cause: Failure,
+  ): AsyncFailable<EImageBackend> {
+    const cleanup = await this.imagesService.hardDelete(imageId);
+    if (HasFailed(cleanup)) {
+      this.logger.error(
+        `Failed to roll back aborted upload ${imageId}: ${cleanup.getReason()}`,
+      );
+    }
+
+    return cause;
   }
 
   public async getConverted(

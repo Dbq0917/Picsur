@@ -2,6 +2,7 @@ import { EImage } from 'picsur-shared/dist/entities/image.entity';
 import { Column, Entity, OneToMany, PrimaryGeneratedColumn } from 'typeorm';
 import { EImageDerivativeBackend } from './image-derivative.entity.js';
 import { EImageFileBackend } from './image-file.entity.js';
+import { ImageStatus } from './image-status.enum.js';
 
 @Entity()
 export class EImageBackend implements EImage {
@@ -37,6 +38,13 @@ export class EImageBackend implements EImage {
     select: false,
   })
   delete_key?: string;
+
+  @Column({
+    type: 'character varying',
+    nullable: false,
+    default: ImageStatus.Ready,
+  })
+  status: ImageStatus;
 
   @OneToMany(() => EImageDerivativeBackend, (derivative) => derivative.image_id)
   derivatives: EImageDerivativeBackend[];
